@@ -178,44 +178,6 @@ Chọn định dạng trong mục **XUẤT ẢNH**:
   (`tên_nobg.psd`, `tên_nobg.pdf`, …) trong thư mục xuất.
 - Đường bo ngoài và nền màu/ảnh vẫn được áp dụng trước khi ghi PSD/PDF.
 
-## Banner quảng cáo — cấu hình
-
-Banner nằm ở **đầu cột xem**, ngay trên hàng tab **Kết quả / So sánh / Ảnh gốc**.
-Click vào banner mở trình duyệt; nút `×` ẩn banner; mục **BANNER QUẢNG CÁO**
-trong panel phải có nút tải lại/hiện lại.
-
-File mặc định `banner.json` nằm cạnh `reMoveBG.exe`:
-
-```json
-{
-  "image": "assets/banner.png",
-  "url": "https://vtools.vn",
-  "alt": "VTools - Giải pháp số cho doanh nghiệp",
-  "enabled": true,
-  "fit": "cover"
-}
-```
-
-- `image`: đường dẫn tương đối so với file JSON, đường dẫn tuyệt đối, hoặc URL
-  `http/https`. Ảnh tối đa 12 MB.
-- `url`: link mở khi click; phải là `http/https`.
-- `alt`: tooltip; có thể bỏ trống.
-- `enabled`: `false` để tắt banner.
-- `fit`: `cover` (mặc định, phủ kín và crop) hoặc `contain`.
-
-Thứ tự tìm nguồn JSON:
-
-1. Ô **Nguồn JSON** trong panel phải (URL hoặc đường dẫn).
-2. `banner.json` cạnh `reMoveBG.exe`.
-3. `%LOCALAPPDATA%\RemoveBgRust\banner.json`.
-
-Nếu dùng URL, JSON và ảnh được tải một lần rồi cache tại
-`%LOCALAPPDATA%\RemoveBgRust\banner-cache`; lần mở sau vẫn hiện banner khi
-offline. Lỗi tải/JSON sai sẽ ẩn banner và hiện lỗi ngắn trong mục cấu hình.
-
-Kích thước gợi ý cho ảnh banner: **1600 × 120 px** (tỉ lệ khoảng 13:1) nếu dùng
-`cover`.
-
 ## Đường bo ngoài — cách dùng
 
 1. Chọn ảnh đã tách nền.
