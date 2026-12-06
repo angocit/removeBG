@@ -1,0 +1,31 @@
+[package]
+name = "removebg"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.92"
+description = "Tách nền ảnh bằng Rust + egui, ONNX Runtime cục bộ"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "reMoveBG"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+eframe = { version = "0.29.1", default-features = false, features = ["glow", "default_fonts"] }
+egui = "0.29.1"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "bmp", "tiff"] }
+rfd = { version = "0.15.4", default-features = false, features = ["common-controls-v6"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+md5 = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-24"] }
+kamadak-exif = "0.6"
+flate2 = "1"
+ag-psd = "0.3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

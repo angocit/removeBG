@@ -1,0 +1,25 @@
+# Rust
+rust/target/
+rust/publish/
+target/
+ads
+
+# Build tooling (MinGW local)
+tools/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+runs/
+dataset/
+*.pt
+
+# Model files (tải hoặc huấn luyện riêng)
+*.onnx
+*.pth
+*.safetensors
+
+# Tạm
+*.log
+TestResults/

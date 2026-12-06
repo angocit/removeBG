@@ -1,0 +1,8 @@
+# Khuyến nghị Python 3.10+ và driver GPU (CUDA) nếu có.
+torch>=2.6
+torchvision>=0.21
+onnx>=1.17
+onnxruntime>=1.20
+numpy>=1.26
+Pillow>=10.4
+tqdm>=4.66
