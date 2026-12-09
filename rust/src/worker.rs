@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 
+use crate::enhance::{EnhanceOptions, Enhancer};
 use crate::imageops::RgbaImage;
 use crate::model::{self, Model};
 use crate::segmentation::{Predictor, SegmentationOptions};
@@ -19,6 +20,12 @@ pub enum Job {
         items: Vec<(u64, PathBuf)>,
         model: Model,
         options: SegmentationOptions,
+        cache_dir: PathBuf,
+    },
+    Enhance {
+        source: PathBuf,
+        model: Model,
+        options: EnhanceOptions,
         cache_dir: PathBuf,
     },
     Download {
@@ -93,6 +100,15 @@ pub enum Msg {
         failed: usize,
         target: Option<PathBuf>,
     },
+    Enhanced {
+        cache: PathBuf,
+        preview: RgbaImage,
+        width: u32,
+        height: u32,
+        elapsed_ms: u64,
+        provider: String,
+    },
+    EnhanceFailed(String),
     JobError(String),
 }
 
@@ -106,6 +122,7 @@ pub fn spawn_worker(
 
 fn worker_loop(job_rx: Receiver<Job>, msg_tx: Sender<Msg>, cancel: Arc<AtomicBool>) {
     let mut predictor: Option<Predictor> = None;
+    let mut enhancer: Option<Enhancer> = None;
 
     while let Ok(job) = job_rx.recv() {
         match job {
@@ -238,6 +255,84 @@ fn worker_loop(job_rx: Receiver<Job>, msg_tx: Sender<Msg>, cancel: Arc<AtomicBoo
                     failed,
                     cancelled,
                 });
+            }
+            Job::Enhance {
+                source,
+                model,
+                options,
+                cache_dir,
+            } => {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = msg_tx.send(Msg::EnhanceFailed("Đã dừng tăng chất lượng.".to_string()));
+                    continue;
+                }
+
+                let key = model.path().to_string_lossy().to_string();
+                if enhancer.as_ref().map(|e| e.key() != key).unwrap_or(true) {
+                    enhancer = None;
+                    let _ = msg_tx.send(Msg::Stage {
+                        text: "Đang nạp mô hình tăng chất lượng…".to_string(),
+                        fraction: 0.0,
+                    });
+                    match Enhancer::new(&model, options.tile) {
+                        Ok(value) => enhancer = Some(value),
+                        Err(error) => {
+                            let _ = msg_tx.send(Msg::JobError(format!(
+                                "Không nạp được mô hình: {error:#}"
+                            )));
+                            let _ = msg_tx.send(Msg::EnhanceFailed(format!("{error:#}")));
+                            continue;
+                        }
+                    }
+                }
+
+                let image = match crate::imageops::load(&source) {
+                    Ok(image) => image,
+                    Err(error) => {
+                        let _ = msg_tx.send(Msg::EnhanceFailed(format!("{error:#}")));
+                        continue;
+                    }
+                };
+
+                let result = {
+                    let enhancer = enhancer.as_mut().expect("enhancer exists");
+                    enhancer.enhance(&image, &options, &cancel, &mut |fraction, text| {
+                        let _ = msg_tx.send(Msg::Stage {
+                            text: text.to_string(),
+                            fraction,
+                        });
+                    })
+                };
+
+                match result {
+                    Ok(enhanced) => {
+                        let _ = std::fs::create_dir_all(&cache_dir);
+                        let cache = cache_dir.join("enhance.png");
+                        match crate::imageops::save_png(&enhanced.image, &cache) {
+                            Ok(()) => {
+                                let preview = enhanced.image.preview(PREVIEW_MAX);
+                                let width = enhanced.image.width;
+                                let height = enhanced.image.height;
+                                let _ = msg_tx.send(Msg::Enhanced {
+                                    cache,
+                                    preview,
+                                    width,
+                                    height,
+                                    elapsed_ms: enhanced.elapsed_ms,
+                                    provider: enhanced.provider,
+                                });
+                            }
+                            Err(error) => {
+                                let _ = msg_tx.send(Msg::EnhanceFailed(format!(
+                                    "Không lưu được kết quả: {error:#}"
+                                )));
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let _ = msg_tx.send(Msg::EnhanceFailed(format!("{error:#}")));
+                    }
+                }
             }
             Job::Download { model } => {
                 let model_id = model.manifest.id.clone();

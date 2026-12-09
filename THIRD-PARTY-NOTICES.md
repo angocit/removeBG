@@ -24,6 +24,12 @@ bản quyền khi phân phối lại.
 - License: MIT
 - https://github.com/PolyMeilex/rfd
 
+## Microsoft Visual C++ Redistributable
+- File: `vc_redist.x64.exe` (bộ cài runtime đi kèm ứng dụng)
+- Copyright Microsoft Corporation
+- Phân phối theo điều khoản redistributable của Microsoft Visual Studio
+- https://learn.microsoft.com/visualstudio/releases/2022/redistribution
+
 ## ag-psd
 - Package: `ag-psd` (ghi PSD một layer RGBA)
 - License: MIT
@@ -52,6 +58,14 @@ bản quyền khi phân phối lại.
 - https://github.com/xuebinqin/DIS
 - Mô hình `isnet-general-use.onnx` phân phối bởi rembg:
   https://github.com/danielgatis/rembg
+
+## Real-ESRGAN (tăng chất lượng ảnh)
+- Tác giả: Xintao Wang và cộng sự
+- License: BSD-3-Clause
+- https://github.com/xinntao/Real-ESRGAN
+- Mô hình `realesr-general-x4v3.onnx` (bản ONNX của `realesr-general-x4v3.pth`,
+  release v0.2.5.0) do bên thứ ba chuyển đổi và phân phối:
+  https://huggingface.co/vlad-grig/realesr-general-x4v3-onnx
 
 ## PyTorch / Torchvision (chỉ dùng khi huấn luyện)
 - License: BSD-style

@@ -42,6 +42,10 @@ nghiệp siêu nhỏ cần xử lý ảnh sản phẩm và giữ dữ liệu t�
   - **Khoảng cách** giữa object và đường bo (0–150 px).
   - **Độ dày** đường bo (1–60 px).
   - Đường bo tự cập nhật khi sửa cọ và khi xuất ảnh.
+- **Tăng chất lượng ảnh** (công cụ riêng, tách biệt với tách nền):
+  - Siêu phân giải **Real-ESRGAN General ×4** (ONNX), chạy CPU theo từng ô.
+  - Làm nét, giảm nhiễu và vỡ khối JPEG cho ảnh chất lượng thấp.
+  - Xem **Kết quả / So sánh / Ảnh gốc**, zoom/pan, lưu PNG hoặc JPG.
 - **Banner quảng cáo** đầu cột xem, đọc từ `banner.json`; click mở website,
   có nút ẩn/hiện và hỗ trợ ảnh cục bộ hoặc URL.
 - Tinh chỉnh: ngưỡng alpha, làm mềm viền, co/giãn, guided-filter refine.
@@ -72,6 +76,8 @@ Tùy chọn tự động cho demo/automation: `--select-all` chọn toàn bộ o
 ```
 
 Yêu cầu: Windows 10/11 x64. Không cần .NET, không cần đăng ký tài khoản.
+Bản publish có kèm **`vc_redist.x64.exe`**; nếu máy thiếu Visual C++ Runtime,
+ứng dụng hiện nút **Cài VC++ Runtime** để chạy bộ cài này (cần UAC).
 
 ## Build
 
@@ -98,6 +104,7 @@ rust/src/app.rs       giao diện, preview, zoom/pan, banner, cọ vẽ, đườ
 rust/src/banner.rs    đọc JSON/ảnh banner, cache, mở link quảng cáo
 rust/src/worker.rs    luồng nền xử lý ảnh / tải model / xuất ảnh
 rust/src/segmentation.rs ONNX Runtime + tiền/hậu xử lý mask
+rust/src/enhance.rs   siêu phân giải ảnh (Real-ESRGAN), chia ô + ghép
 rust/src/outline.rs   đường bo ngoài (distance transform)
 rust/src/brush.rs     cọ alpha, undo/redo, cache
 rust/src/imageops.rs  đọc/ghi ảnh, resize, orientation, nền
@@ -189,9 +196,25 @@ Chọn định dạng trong mục **XUẤT ẢNH**:
 Đường bo dùng **distance transform** (khoảng cách Euclid) nên bo tròn tự nhiên
 quanh object, không bị vuông như phép giãn mask thông thường.
 
+## Tăng chất lượng ảnh — cách dùng
+
+Công cụ này **tách biệt** với tách nền: bấm nút **Tăng chất lượng** trên thanh
+tiêu đề để chuyển chế độ.
+
+1. Bấm **Chọn ảnh** (hoặc kéo-thả ảnh vào cửa sổ).
+2. Chọn mô hình **Real-ESRGAN General ×4**; nếu chưa có, bấm **Tải xuống** (4,9 MB).
+3. Chọn **đầu ra ×2 / ×4** và **kích thước ô** (ô nhỏ = ít RAM, chậm hơn).
+4. Bấm **Tăng chất lượng** và chờ; thanh tiến trình hiển thị tiến độ, có thể **Dừng**.
+5. Xem **So sánh** (kéo thanh giữa) rồi **Lưu ảnh** (PNG/JPG).
+
+Ảnh được phóng theo hệ số mô hình (mặc định ×4). Giới hạn kết quả là **8192 px**
+mỗi cạnh để tránh tràn RAM trên CPU; ảnh lớn hơn cần giảm kích thước gốc.
+
 ## Giới hạn
 
 - Chỉ CPU (ONNX Runtime). Chưa bật DirectML/CUDA.
+- Tăng chất lượng ảnh ×4 chạy CPU: ảnh lớn có thể mất vài chục giây; kết quả
+  giới hạn 8192 px mỗi cạnh.
 - Định dạng: JPG, PNG, WebP, BMP, TIFF.
 - Zoom bằng click/Ctrl+click và pan bằng `Space` + kéo; chưa hỗ trợ zoom bằng con lăn chuột.
 - Banner mặc định dùng file cục bộ; nếu trỏ URL cần Internet cho lần tải đầu.

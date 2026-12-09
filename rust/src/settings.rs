@@ -53,6 +53,9 @@ pub struct Settings {
     pub export_folder: PathBuf,
     pub banner_enabled: bool,
     pub banner_json_url: String,
+    pub enhance_model_id: String,
+    pub enhance_scale: u32,
+    pub enhance_tile: u32,
 }
 
 impl Default for Settings {
@@ -80,6 +83,9 @@ impl Default for Settings {
             export_folder: default_export_folder(),
             banner_enabled: true,
             banner_json_url: "https://data.vtools.vn/ads/banner.json".to_string(),
+            enhance_model_id: "realesr-general-x4v3".to_string(),
+            enhance_scale: 4,
+            enhance_tile: 256,
         }
     }
 }

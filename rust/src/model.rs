@@ -19,6 +19,21 @@ impl Default for PostProcess {
     }
 }
 
+/// Loại tác vụ của mô hình ONNX.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModelTask {
+    /// Tách nền: trả về mask 1 kênh.
+    Segment,
+    /// Tăng chất lượng: siêu phân giải ảnh RGB (ví dụ Real-ESRGAN).
+    Enhance,
+}
+
+impl Default for ModelTask {
+    fn default() -> Self {
+        Self::Segment
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct ModelManifest {
@@ -33,6 +48,9 @@ pub struct ModelManifest {
     pub post_process: PostProcess,
     pub output_name: Option<String>,
     pub invert: bool,
+    pub task: ModelTask,
+    /// Hệ số phóng đại gốc của mô hình tăng chất lượng (thường là 4).
+    pub scale: u32,
     pub download_url: Option<String>,
     pub md5: Option<String>,
     pub size_bytes: u64,
@@ -55,6 +73,8 @@ impl Default for ModelManifest {
             post_process: PostProcess::MinMax,
             output_name: None,
             invert: false,
+            task: ModelTask::Segment,
+            scale: 4,
             download_url: None,
             md5: None,
             size_bytes: 0,
@@ -164,6 +184,32 @@ pub fn builtin_models() -> Vec<Model> {
             license_url: Some("https://github.com/xuebinqin/DIS".into()),
             source_url: Some("https://github.com/danielgatis/rembg".into()),
             ..Default::default()
+        },
+        base_dir: base.clone(),
+        is_builtin: true,
+    });
+
+    models.push(Model {
+        manifest: ModelManifest {
+            id: "realesr-general-x4v3".into(),
+            name: "Real-ESRGAN General ×4".into(),
+            description: "Tăng chất lượng ảnh ×4: làm nét, giảm nhiễu và vỡ khối JPEG. Phù hợp ảnh sản phẩm/đời thường; chạy CPU theo từng ô nhỏ. Chỉ 4,9 MB.".into(),
+            file_name: "realesr-general-x4v3.onnx".into(),
+            input_width: 256,
+            input_height: 256,
+            mean: vec![0.0, 0.0, 0.0],
+            std: vec![1.0, 1.0, 1.0],
+            post_process: PostProcess::None,
+            output_name: Some("output".into()),
+            invert: false,
+            task: ModelTask::Enhance,
+            scale: 4,
+            download_url: Some("https://huggingface.co/vlad-grig/realesr-general-x4v3-onnx/resolve/main/onnx/model.onnx".into()),
+            md5: Some("6a42e217b2fef9d39078fa811c8427c6".into()),
+            size_bytes: 4_866_420,
+            license: Some("BSD-3-Clause (Real-ESRGAN)".into()),
+            license_url: Some("https://github.com/xinntao/Real-ESRGAN".into()),
+            source_url: Some("https://huggingface.co/vlad-grig/realesr-general-x4v3-onnx".into()),
         },
         base_dir: base,
         is_builtin: true,
@@ -385,4 +431,34 @@ fn md5_file(path: &Path) -> anyhow::Result<String> {
         ctx.consume(&buffer[..read]);
     }
     Ok(format!("{:x}", ctx.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Tải thử mô hình tăng chất lượng qua đúng client `reqwest` của ứng dụng.
+    /// Chạy thủ công: `$env:REMOVEBG_DOWNLOAD_TEST = "1"; cargo test --release download_smoke -- --nocapture`
+    #[test]
+    fn download_smoke_fetches_enhance_model() {
+        if std::env::var("REMOVEBG_DOWNLOAD_TEST").is_err() {
+            return;
+        }
+        let mut model = builtin_models()
+            .into_iter()
+            .find(|m| m.manifest.id == "realesr-general-x4v3")
+            .expect("có mô hình tăng chất lượng");
+        let dir = std::env::temp_dir().join(format!("removebg-dl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        model.base_dir = dir.clone();
+
+        let cancel = AtomicBool::new(false);
+        let result = download_model(&model, |_, _, _| {}, &cancel);
+        assert!(result.is_ok(), "tải thất bại: {:?}", result.err());
+        assert!(model.path().is_file());
+        let size = fs::metadata(model.path()).unwrap().len();
+        assert_eq!(size, model.manifest.size_bytes);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

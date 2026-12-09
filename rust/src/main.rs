@@ -3,6 +3,7 @@
 mod app;
 mod banner;
 mod brush;
+mod enhance;
 mod imageops;
 mod model;
 mod outline;

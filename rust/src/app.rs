@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 
 use crate::banner;
 use crate::brush::EditSession;
+use crate::enhance::EnhanceOptions;
 use crate::imageops::RgbaImage;
-use crate::model::{self, Model, ModelManifest, PostProcess};
+use crate::model::{self, Model, ModelManifest, ModelTask, PostProcess};
 use crate::outline::{self, OutlineOptions};
 use crate::segmentation::SegmentationOptions;
 use crate::settings::{
@@ -45,6 +46,12 @@ enum ViewMode {
     Result,
     Compare,
     Original,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppMode {
+    RemoveBg,
+    Enhance,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +115,21 @@ struct ImportState {
     norm_index: usize,
     post_index: usize,
     output_name: String,
+    task_index: usize,
+}
+
+#[derive(Default)]
+struct EnhanceState {
+    source_path: Option<PathBuf>,
+    source_name: String,
+    source_size: (u32, u32),
+    source_preview: Option<RgbaImage>,
+    source_texture: Option<TextureHandle>,
+    result_cache: Option<PathBuf>,
+    result_texture: Option<TextureHandle>,
+    result_size: (u32, u32),
+    elapsed_ms: u64,
+    provider: String,
 }
 
 struct PreviewSnapshot {
@@ -132,6 +154,10 @@ pub struct TachNenApp {
     last_settings_save: Instant,
     models: Vec<Model>,
     selected_model: usize,
+    selected_enhance: usize,
+    mode: AppMode,
+    enhance: EnhanceState,
+    pending_enhance: bool,
     items: Vec<Item>,
     selected: Option<u64>,
     next_id: u64,
@@ -203,7 +229,19 @@ impl TachNenApp {
         let models = model::load_all();
         let selected_model = models
             .iter()
-            .position(|m| m.manifest.id == settings.model_id)
+            .position(|m| m.manifest.task == ModelTask::Segment && m.manifest.id == settings.model_id)
+            .or_else(|| {
+                models
+                    .iter()
+                    .position(|m| m.manifest.task == ModelTask::Segment)
+            })
+            .unwrap_or(0);
+        let selected_enhance = models
+            .iter()
+            .position(|m| {
+                m.manifest.task == ModelTask::Enhance && m.manifest.id == settings.enhance_model_id
+            })
+            .or_else(|| models.iter().position(|m| m.manifest.task == ModelTask::Enhance))
             .unwrap_or(0);
 
         let cache_dir = settings::cache_dir();
@@ -220,6 +258,10 @@ impl TachNenApp {
             last_settings_save: Instant::now(),
             models,
             selected_model,
+            selected_enhance,
+            mode: AppMode::RemoveBg,
+            enhance: EnhanceState::default(),
+            pending_enhance: false,
             items: Vec::new(),
             selected: None,
             next_id: 1,
@@ -291,16 +333,55 @@ impl TachNenApp {
         self.models.get(self.selected_model)
     }
 
+    fn selected_enhance_model(&self) -> Option<&Model> {
+        let model = self.models.get(self.selected_enhance)?;
+        if model.manifest.task == ModelTask::Enhance {
+            Some(model)
+        } else {
+            None
+        }
+    }
+
     fn refresh_models(&mut self, preferred_id: Option<String>) {
         let preferred = preferred_id.unwrap_or_else(|| self.settings.model_id.clone());
         self.models = model::load_all();
         self.selected_model = self
             .models
             .iter()
-            .position(|model| model.manifest.id == preferred)
+            .position(|model| {
+                model.manifest.task == ModelTask::Segment && model.manifest.id == preferred
+            })
+            .or_else(|| {
+                self.models.iter().position(|model| {
+                    model.manifest.task == ModelTask::Segment
+                        && model.manifest.id == self.settings.model_id
+                })
+            })
+            .or_else(|| {
+                self.models
+                    .iter()
+                    .position(|model| model.manifest.task == ModelTask::Segment)
+            })
             .unwrap_or(0);
         if let Some(model) = self.selected_model() {
             self.settings.model_id = model.manifest.id.clone();
+            self.settings_dirty = true;
+        }
+        self.selected_enhance = self
+            .models
+            .iter()
+            .position(|model| {
+                model.manifest.task == ModelTask::Enhance
+                    && model.manifest.id == self.settings.enhance_model_id
+            })
+            .or_else(|| {
+                self.models
+                    .iter()
+                    .position(|model| model.manifest.task == ModelTask::Enhance)
+            })
+            .unwrap_or(0);
+        if let Some(model) = self.selected_enhance_model() {
+            self.settings.enhance_model_id = model.manifest.id.clone();
             self.settings_dirty = true;
         }
     }
@@ -1012,6 +1093,134 @@ impl TachNenApp {
         self.status = "Đã xoá tệp mô hình.".to_string();
     }
 
+    fn set_enhance_source(&mut self, path: PathBuf, ctx: &egui::Context) {
+        match crate::imageops::load(&path) {
+            Ok(image) => {
+                self.texture_counter += 1;
+                let name = format!("enhance-source-{}", self.texture_counter);
+                let preview = image.preview(PREVIEW_MAX);
+                let texture = ctx.load_texture(name, preview.to_color_image(), TEXTURE_LINEAR);
+                self.enhance.source_name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("image")
+                    .to_string();
+                self.enhance.source_size = (image.width, image.height);
+                self.enhance.source_preview = Some(preview);
+                self.enhance.source_texture = Some(texture);
+                self.enhance.source_path = Some(path);
+                self.enhance.result_cache = None;
+                self.enhance.result_texture = None;
+                self.enhance.result_size = (0, 0);
+                self.enhance.elapsed_ms = 0;
+                self.enhance.provider.clear();
+                self.reset_view();
+                self.status = "Đã chọn ảnh để tăng chất lượng.".to_string();
+            }
+            Err(error) => {
+                self.error_message = Some(format!("Không mở được ảnh: {error:#}"));
+            }
+        }
+    }
+
+    fn pick_enhance_source(&mut self, ctx: &egui::Context) {
+        let files = rfd::FileDialog::new()
+            .add_filter("Ảnh", &["jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff"])
+            .pick_file();
+        if let Some(path) = files {
+            self.set_enhance_source(path, ctx);
+        }
+    }
+
+    fn begin_enhance(&mut self) {
+        if self.busy {
+            return;
+        }
+        let Some(source) = self.enhance.source_path.clone() else {
+            self.error_message = Some("Hãy chọn một ảnh để tăng chất lượng.".to_string());
+            return;
+        };
+        let Some(model) = self.selected_enhance_model().cloned() else {
+            self.error_message = Some("Chưa chọn mô hình tăng chất lượng.".to_string());
+            return;
+        };
+        if !model.is_downloaded() {
+            if model.manifest.download_url.is_some() {
+                self.pending_enhance = true;
+                self.start_download(model);
+                return;
+            }
+            self.error_message = Some("Mô hình chưa có tệp ONNX.".to_string());
+            return;
+        }
+
+        self.busy = true;
+        self.busy_label = "Đang chuẩn bị tăng chất lượng…".to_string();
+        self.progress = 0.0;
+        self.status = "Đang tăng chất lượng ảnh…".to_string();
+        self.cancel.store(false, Ordering::Relaxed);
+        let options = EnhanceOptions {
+            scale: self.settings.enhance_scale,
+            tile: self.settings.enhance_tile,
+        };
+        let cache_dir = self.cache_dir.join("enhance");
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let _ = self.job_tx.send(Job::Enhance {
+            source,
+            model,
+            options,
+            cache_dir,
+        });
+    }
+
+    fn export_enhance(&mut self) {
+        if self.busy {
+            return;
+        }
+        let Some(cache) = self.enhance.result_cache.clone() else {
+            self.error_message = Some("Chưa có kết quả tăng chất lượng.".to_string());
+            return;
+        };
+        let stem = Path::new(&self.enhance.source_name)
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or("image");
+        let suggested = format!("{stem}_x{}.png", self.settings.enhance_scale);
+        let Some(target) = rfd::FileDialog::new()
+            .set_file_name(&suggested)
+            .set_directory(&self.settings.export_folder)
+            .add_filter("PNG", &["png"])
+            .add_filter("JPEG", &["jpg", "jpeg"])
+            .save_file()
+        else {
+            return;
+        };
+
+        let extension = target
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(|value| value.to_ascii_lowercase())
+            .unwrap_or_else(|| "png".to_string());
+        let result = if matches!(extension.as_str(), "jpg" | "jpeg") {
+            crate::imageops::load(&cache).and_then(|image| {
+                crate::imageops::save_jpeg(&image, &target, self.settings.jpeg_quality)
+            })
+        } else {
+            std::fs::copy(&cache, &target)
+                .map(|_| ())
+                .map_err(|error| anyhow::anyhow!(error))
+        };
+
+        match result {
+            Ok(()) => {
+                self.status = format!("Đã lưu ảnh tăng chất lượng: {}", target.display());
+            }
+            Err(error) => {
+                self.error_message = Some(format!("Không lưu được ảnh: {error:#}"));
+            }
+        }
+    }
+
     fn export_all(&mut self) {
         self.flush_edit();
         self.close_edit();
@@ -1269,7 +1478,10 @@ impl TachNenApp {
                         self.error_message = Some(self.status.clone());
                     } else {
                         self.status = "Đã tải mô hình.".to_string();
-                        if let Some(pending) = self.pending_process.take() {
+                        if self.pending_enhance {
+                            self.pending_enhance = false;
+                            self.begin_enhance();
+                        } else if let Some(pending) = self.pending_process.take() {
                             self.begin_process(pending);
                         }
                     }
@@ -1292,6 +1504,41 @@ impl TachNenApp {
                             format!("Đã xuất {exported} ảnh vào {}", folder.display())
                         };
                     }
+                }
+                Msg::Enhanced {
+                    cache,
+                    preview,
+                    width,
+                    height,
+                    elapsed_ms,
+                    provider,
+                } => {
+                    self.busy = false;
+                    self.progress = 0.0;
+                    self.busy_label.clear();
+                    self.texture_counter += 1;
+                    let name = format!("enhance-result-{}", self.texture_counter);
+                    let texture =
+                        ctx.load_texture(name, preview.to_color_image(), TEXTURE_LINEAR);
+                    self.enhance.result_cache = Some(cache);
+                    self.enhance.result_texture = Some(texture);
+                    self.enhance.result_size = (width, height);
+                    self.enhance.elapsed_ms = elapsed_ms;
+                    self.enhance.provider = provider;
+                    self.view_mode = ViewMode::Compare;
+                    self.reset_view();
+                    self.status = format!(
+                        "Đã tăng chất lượng lên {width} × {height}px ({:.1}s).",
+                        elapsed_ms as f32 / 1000.0
+                    );
+                }
+                Msg::EnhanceFailed(error) => {
+                    self.busy = false;
+                    self.progress = 0.0;
+                    self.busy_label.clear();
+                    self.cancel.store(false, Ordering::Relaxed);
+                    self.status = format!("Lỗi tăng chất lượng: {error}");
+                    self.error_message = Some(self.status.clone());
                 }
                 Msg::JobError(error) => {
                     self.error_message = Some(error.clone());
@@ -1408,6 +1655,51 @@ impl TachNenApp {
         }
     }
 
+    fn vc_redist_path() -> Option<PathBuf> {
+        let beside_exe = std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(|dir| dir.join("vc_redist.x64.exe")));
+        let current = PathBuf::from("vc_redist.x64.exe");
+        [beside_exe, Some(current)]
+            .into_iter()
+            .flatten()
+            .find(|path| path.is_file())
+    }
+
+    fn install_vc_runtime(&mut self) {
+        let Some(path) = Self::vc_redist_path() else {
+            self.error_message = Some(
+                "Không tìm thấy vc_redist.x64.exe cạnh ứng dụng. Hãy tải bản cài Visual C++ \
+                 Redistributable 2015-2022 x64 từ Microsoft."
+                    .to_string(),
+            );
+            return;
+        };
+
+        let result = std::process::Command::new(&path)
+            .args(["/install", "/passive", "/norestart"])
+            .current_dir(path.parent().unwrap_or_else(|| Path::new(".")))
+            .spawn();
+
+        match result {
+            Ok(_) => {
+                self.status = "Đã mở bộ cài Visual C++ Runtime. Cài xong hãy mở lại ứng dụng."
+                    .to_string();
+                self.error_message = Some(
+                    "Đã mở bộ cài Visual C++ Runtime (cần quyền quản trị). \
+                     Cài xong hãy khởi động lại reMoveBG.exe."
+                        .to_string(),
+                );
+            }
+            Err(error) => {
+                self.error_message = Some(format!(
+                    "Không chạy được {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+
     fn import_onnx_dialog(&mut self) {
         let Some(path) = rfd::FileDialog::new()
             .add_filter("ONNX", &["onnx"])
@@ -1429,6 +1721,7 @@ impl TachNenApp {
             norm_index: 0,
             post_index: 0,
             output_name: String::new(),
+            task_index: 0,
         });
     }
 
@@ -1448,6 +1741,11 @@ impl TachNenApp {
             3 => PostProcess::None,
             _ => PostProcess::MinMax,
         };
+        let task = if import.task_index == 1 {
+            ModelTask::Enhance
+        } else {
+            ModelTask::Segment
+        };
         let manifest = ModelManifest {
             id: import.id,
             name: import.name,
@@ -1463,6 +1761,7 @@ impl TachNenApp {
             } else {
                 Some(import.output_name.trim().to_string())
             },
+            task,
             license: Some("Mô hình cá nhân".to_string()),
             ..Default::default()
         };
@@ -1490,12 +1789,11 @@ impl TachNenApp {
                     )));
                     ui.add_space(10.0);
                     ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("Tách Nền AI")
-                                .size(20.0)
-                                .strong()
-                                .color(TEXT),
-                        );
+                        let title = match self.mode {
+                            AppMode::RemoveBg => "Tách Nền AI",
+                            AppMode::Enhance => "Tăng Chất Lượng Ảnh",
+                        };
+                        ui.label(RichText::new(title).size(20.0).strong().color(TEXT));
                         ui.label(
                             RichText::new("Xử lý ảnh offline trên máy")
                                 .size(10.5)
@@ -1503,19 +1801,48 @@ impl TachNenApp {
                         );
                     });
 
+                    ui.add_space(18.0);
+                    ui.horizontal(|ui| {
+                        let mut switch = None;
+                        if ui
+                            .selectable_label(self.mode == AppMode::RemoveBg, "Tách nền")
+                            .clicked()
+                        {
+                            switch = Some(AppMode::RemoveBg);
+                        }
+                        if ui
+                            .selectable_label(self.mode == AppMode::Enhance, "Tăng chất lượng")
+                            .clicked()
+                        {
+                            switch = Some(AppMode::Enhance);
+                        }
+                        if let Some(mode) = switch {
+                            self.switch_mode(mode);
+                        }
+                    });
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (label, action) = match self.mode {
+                            AppMode::RemoveBg => ("＋  Thêm ảnh", true),
+                            AppMode::Enhance => ("＋  Chọn ảnh", false),
+                        };
                         if ui
                             .add_enabled(
                                 !self.busy,
                                 egui::Button::new(
-                                    RichText::new("＋  Thêm ảnh").strong().color(Color32::from_rgb(4, 32, 29)),
+                                    RichText::new(label).strong().color(Color32::from_rgb(4, 32, 29)),
                                 )
                                 .fill(ACCENT)
                                 .rounding(9.0),
                             )
                             .clicked()
                         {
-                            self.add_files_dialog();
+                            if action {
+                                self.add_files_dialog();
+                            } else {
+                                let ctx = ui.ctx().clone();
+                                self.pick_enhance_source(&ctx);
+                            }
                         }
                         ui.add_space(10.0);
                         egui::Frame::none()
@@ -1556,15 +1883,22 @@ impl TachNenApp {
                                     .color(TEXT_MUTED),
                             );
                         } else {
-                            ui.label(
-                                RichText::new(format!(
+                            let summary = match self.mode {
+                                AppMode::RemoveBg => format!(
                                     "{} ảnh · {} đã xử lý",
                                     self.items.len(),
                                     self.items.iter().filter(|item| item.result.is_some()).count()
-                                ))
-                                .size(10.5)
-                                .color(TEXT_MUTED),
-                            );
+                                ),
+                                AppMode::Enhance => {
+                                    let (w, h) = self.enhance.result_size;
+                                    if w > 0 {
+                                        format!("Kết quả {w} × {h}px")
+                                    } else {
+                                        "Chế độ tăng chất lượng".to_string()
+                                    }
+                                }
+                            };
+                            ui.label(RichText::new(summary).size(10.5).color(TEXT_MUTED));
                         }
                     });
                 });
@@ -1574,17 +1908,623 @@ impl TachNenApp {
             .exact_width(304.0)
             .resizable(false)
             .frame(card_frame(12.0))
-            .show(ctx, |ui| self.draw_library(ui));
+            .show(ctx, |ui| match self.mode {
+                AppMode::RemoveBg => self.draw_library(ui),
+                AppMode::Enhance => self.draw_enhance_side(ui),
+            });
 
         egui::SidePanel::right("controls")
             .exact_width(364.0)
             .resizable(false)
             .frame(card_frame(12.0))
-            .show(ctx, |ui| self.draw_controls(ui));
+            .show(ctx, |ui| match self.mode {
+                AppMode::RemoveBg => self.draw_controls(ui),
+                AppMode::Enhance => self.draw_enhance_controls(ui),
+            });
 
         egui::CentralPanel::default()
             .frame(card_frame(10.0))
-            .show(ctx, |ui| self.draw_preview(ui));
+            .show(ctx, |ui| match self.mode {
+                AppMode::RemoveBg => self.draw_preview(ui),
+                AppMode::Enhance => self.draw_enhance_preview(ui),
+            });
+    }
+
+    fn switch_mode(&mut self, mode: AppMode) {
+        if self.mode == mode {
+            return;
+        }
+        self.close_edit();
+        self.mode = mode;
+        self.reset_view();
+        self.view_mode = match mode {
+            AppMode::RemoveBg => ViewMode::Result,
+            AppMode::Enhance => ViewMode::Compare,
+        };
+        self.status = match mode {
+            AppMode::RemoveBg => format!("Chế độ tách nền · {} ảnh.", self.items.len()),
+            AppMode::Enhance => {
+                "Chế độ tăng chất lượng ảnh · chọn ảnh rồi bấm Tăng chất lượng.".to_string()
+            }
+        };
+    }
+
+    fn draw_enhance_side(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Ảnh đầu vào").size(14.0).strong().color(TEXT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Chọn ảnh").small())
+                    .clicked()
+                {
+                    let ctx = ui.ctx().clone();
+                    self.pick_enhance_source(&ctx);
+                }
+            });
+        });
+        ui.label(
+            RichText::new("Kéo thả ảnh vào cửa sổ hoặc bấm “Chọn ảnh”.")
+                .size(11.0)
+                .color(TEXT_MUTED),
+        );
+        ui.add_space(6.0);
+
+        let side = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(side, side), Sense::hover());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 10.0, Color32::from_rgb(10, 15, 21));
+        draw_checkerboard(&painter, rect.shrink(1.0));
+        if let Some(texture) = self.enhance.source_texture.as_ref() {
+            let size = texture.size_vec2();
+            let fit = fit_size(size, rect.shrink(8.0).size());
+            let image_rect = Rect::from_center_size(rect.center(), fit);
+            let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+            painter.image(texture.id(), image_rect, uv, Color32::WHITE);
+        } else {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Chưa chọn ảnh",
+                egui::FontId::proportional(14.0),
+                TEXT_DIM,
+            );
+        }
+        painter.rect_stroke(rect, 10.0, Stroke::new(1.0_f32, BORDER));
+
+        ui.add_space(8.0);
+        if let Some(path) = self.enhance.source_path.as_ref() {
+            ui.label(
+                RichText::new(truncate(&self.enhance.source_name, 34))
+                    .size(12.0)
+                    .strong()
+                    .color(TEXT),
+            );
+            let (width, height) = self.enhance.source_size;
+            ui.label(
+                RichText::new(format!("Ảnh gốc: {width} × {height}px"))
+                    .size(10.5)
+                    .color(TEXT_DIM),
+            );
+            let scale = self.settings.enhance_scale.max(1);
+            ui.label(
+                RichText::new(format!("Dự kiến: {} × {}px", width * scale, height * scale))
+                    .size(10.5)
+                    .color(TEXT_DIM),
+            );
+            if let Ok(meta) = std::fs::metadata(path) {
+                ui.label(
+                    RichText::new(format!("{} · {}", format_size(meta.len()), path.to_string_lossy()))
+                        .size(9.5)
+                        .color(TEXT_MUTED),
+                );
+            }
+        } else {
+            ui.label(
+                RichText::new("Chưa có ảnh nào được chọn.")
+                    .size(11.0)
+                    .color(TEXT_MUTED),
+            );
+        }
+
+        if self.enhance.result_cache.is_some() {
+            ui.add_space(8.0);
+            ui.separator();
+            section_title(ui, "KẾT QUẢ");
+            let (width, height) = self.enhance.result_size;
+            ui.label(
+                RichText::new(format!("{width} × {height}px"))
+                    .size(12.0)
+                    .strong()
+                    .color(SUCCESS),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "{:.1}s · {}",
+                    self.enhance.elapsed_ms as f32 / 1000.0,
+                    self.enhance.provider
+                ))
+                .size(10.0)
+                .color(TEXT_MUTED),
+            );
+            if ui
+                .add_enabled(
+                    !self.busy,
+                    egui::Button::new(RichText::new("Lưu kết quả").strong())
+                        .fill(ACCENT)
+                        .rounding(8.0),
+                )
+                .clicked()
+            {
+                self.export_enhance();
+            }
+        }
+
+        ui.add_space(8.0);
+        ui.separator();
+        section_title(ui, "THƯ MỤC XUẤT");
+        ui.horizontal(|ui| {
+            if ui.button("Chọn thư mục…").clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_directory(&self.settings.export_folder)
+                    .pick_folder()
+                {
+                    self.settings.export_folder = path;
+                    self.settings_dirty = true;
+                }
+            }
+            if ui.small_button("Mở").clicked() {
+                Self::open_folder(&self.settings.export_folder);
+            }
+        });
+        ui.label(
+            RichText::new(self.settings.export_folder.to_string_lossy())
+                .size(10.0)
+                .color(TEXT_MUTED),
+        );
+    }
+
+    fn draw_enhance_controls(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .id_salt("enhance-scroll")
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .show(ui, |ui| {
+                ui.add_space(8.0);
+                section_title(ui, "MÔ HÌNH TĂNG CHẤT LƯỢNG");
+
+                let enhance_indices: Vec<usize> = self
+                    .models
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, model)| model.manifest.task == ModelTask::Enhance)
+                    .map(|(index, _)| index)
+                    .collect();
+
+                if enhance_indices.is_empty() {
+                    ui.label(
+                        RichText::new("Chưa có mô hình tăng chất lượng. Hãy nhập tệp ONNX siêu phân giải.")
+                            .size(11.0)
+                            .color(DANGER),
+                    );
+                }
+
+                let selected_name = self
+                    .selected_enhance_model()
+                    .map(|model| model.manifest.name.clone())
+                    .unwrap_or_else(|| "—".to_string());
+                let mut new_selection = None;
+                egui::ComboBox::from_id_salt("enhance-model-combo")
+                    .width(ui.available_width())
+                    .selected_text(selected_name)
+                    .show_ui(ui, |ui| {
+                        for &index in &enhance_indices {
+                            let model = &self.models[index];
+                            if ui
+                                .selectable_label(self.selected_enhance == index, &model.manifest.name)
+                                .clicked()
+                            {
+                                new_selection = Some(index);
+                            }
+                        }
+                    });
+                if let Some(index) = new_selection {
+                    self.selected_enhance = index;
+                    if let Some(model) = self.selected_enhance_model() {
+                        self.settings.enhance_model_id = model.manifest.id.clone();
+                        self.settings_dirty = true;
+                    }
+                }
+
+                if let Some(model) = self.selected_enhance_model().cloned() {
+                    ui.label(
+                        RichText::new(&model.manifest.description)
+                            .size(11.0)
+                            .color(TEXT_DIM),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · hệ số ×{} · ô {} px",
+                            model.size_label(),
+                            model.manifest.scale.max(1),
+                            model.manifest.input_width
+                        ))
+                        .size(10.0)
+                        .color(TEXT_MUTED),
+                    );
+                    if let Some(license) = model.manifest.license.as_ref() {
+                        ui.label(RichText::new(license).size(10.0).color(TEXT_MUTED));
+                    }
+
+                    if !model.is_downloaded() {
+                        if ui
+                            .add_enabled(
+                                !self.busy && model.manifest.download_url.is_some(),
+                                egui::Button::new("Tải xuống").rounding(8.0),
+                            )
+                            .clicked()
+                        {
+                            self.start_download(model.clone());
+                        }
+                    } else if ui
+                        .add_enabled(!self.busy, egui::Button::new("Xoá tệp mô hình").small())
+                        .clicked()
+                    {
+                        let preferred = model.manifest.id.clone();
+                        if model.is_builtin {
+                            let _ = std::fs::remove_file(model.path());
+                        } else {
+                            let _ = std::fs::remove_dir_all(&model.base_dir);
+                        }
+                        self.refresh_models(Some(preferred));
+                        self.status = "Đã xoá tệp mô hình.".to_string();
+                    }
+                    if let Some(download) = self.download.as_ref() {
+                        if download.model_id == model.manifest.id {
+                            ui.add(
+                                egui::ProgressBar::new(download.fraction)
+                                    .desired_width(ui.available_width()),
+                            );
+                            ui.label(RichText::new(&download.detail).size(10.0).color(TEXT_MUTED));
+                        }
+                    }
+                }
+
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Nhập mô hình ONNX").small())
+                    .clicked()
+                {
+                    self.import_onnx_dialog();
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                section_title(ui, "TÙY CHỌN");
+                let native = self
+                    .selected_enhance_model()
+                    .map(|model| model.manifest.scale.max(1))
+                    .unwrap_or(4);
+                let mut scale = self.settings.enhance_scale;
+                egui::ComboBox::from_id_salt("enhance-scale-combo")
+                    .width(ui.available_width())
+                    .selected_text(format!("Đầu ra ×{scale}"))
+                    .show_ui(ui, |ui| {
+                        for candidate in [2_u32, 4_u32] {
+                            if candidate <= native {
+                                ui.selectable_value(
+                                    &mut scale,
+                                    candidate,
+                                    format!("×{candidate}"),
+                                );
+                            }
+                        }
+                    });
+                if scale != self.settings.enhance_scale {
+                    self.settings.enhance_scale = scale;
+                    self.settings_dirty = true;
+                }
+
+                let mut tile = self.settings.enhance_tile;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut tile, 96..=512)
+                            .step_by(32.0)
+                            .text("Kích thước ô (px)"),
+                    )
+                    .changed()
+                {
+                    self.settings.enhance_tile = tile;
+                    self.settings_dirty = true;
+                }
+                ui.label(
+                    RichText::new(
+                        "Ô nhỏ = ít RAM, chậm hơn; ô lớn = nhanh hơn nhưng tốn RAM. \
+                         Chỉ CPU nên ảnh lớn sẽ mất vài chục giây.",
+                    )
+                    .size(10.0)
+                    .color(TEXT_MUTED),
+                );
+
+                ui.add_space(10.0);
+                let can_run = !self.busy && self.enhance.source_path.is_some();
+                if ui
+                    .add_enabled(
+                        can_run,
+                        egui::Button::new(RichText::new("Tăng chất lượng").strong())
+                            .fill(ACCENT)
+                            .rounding(8.0),
+                    )
+                    .clicked()
+                {
+                    self.begin_enhance();
+                }
+                if ui
+                    .add_enabled(
+                        !self.busy && self.enhance.result_cache.is_some(),
+                        egui::Button::new("Lưu kết quả").rounding(8.0),
+                    )
+                    .clicked()
+                {
+                    self.export_enhance();
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                section_title(ui, "HƯỚNG DẪN");
+                ui.label(
+                    RichText::new(
+                        "1. Chọn ảnh cần làm nét.\n\
+                         2. Chọn mô hình (mặc định Real-ESRGAN ×4).\n\
+                         3. Bấm Tăng chất lượng, chờ trong lúc CPU chạy.\n\
+                         4. Xem So sánh rồi Lưu kết quả.",
+                    )
+                    .size(10.5)
+                    .color(TEXT_DIM),
+                );
+            });
+    }
+
+    fn draw_enhance_preview(&mut self, ui: &mut egui::Ui) {
+        let has_result = self.enhance.result_texture.is_some();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let mut mode = self.view_mode;
+            if ui.selectable_label(mode == ViewMode::Result, "Kết quả").clicked() {
+                mode = ViewMode::Result;
+            }
+            if ui.selectable_label(mode == ViewMode::Compare, "So sánh").clicked() {
+                mode = ViewMode::Compare;
+            }
+            if ui.selectable_label(mode == ViewMode::Original, "Ảnh gốc").clicked() {
+                mode = ViewMode::Original;
+            }
+            if !has_result {
+                mode = ViewMode::Original;
+            }
+            self.view_mode = mode;
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(
+                        !self.busy && has_result,
+                        egui::Button::new(RichText::new("Lưu ảnh").strong().color(Color32::from_rgb(4, 32, 29)))
+                            .fill(ACCENT)
+                            .rounding(8.0),
+                    )
+                    .clicked()
+                {
+                    self.export_enhance();
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(self.zoom > 1.0001, egui::Button::new("Vừa khung").small())
+                    .clicked()
+                {
+                    self.reset_view();
+                }
+                if ui
+                    .add_enabled(self.zoom < 15.999, egui::Button::new("+").small())
+                    .clicked()
+                {
+                    self.zoom_by(1.4);
+                }
+                ui.label(
+                    RichText::new(format!("{:.0}%", self.zoom * 100.0))
+                        .size(11.0)
+                        .color(TEXT_DIM),
+                );
+                if ui
+                    .add_enabled(self.zoom > 1.0001, egui::Button::new("−").small())
+                    .clicked()
+                {
+                    self.zoom_by(1.0 / 1.4);
+                }
+            });
+        });
+        if self.view_mode == ViewMode::Compare && has_result {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("So sánh").size(10.5).color(TEXT_MUTED));
+                ui.add(egui::Slider::new(&mut self.compare_ratio, 0.05..=0.95).show_value(false));
+            });
+        }
+
+        ui.add_space(4.0);
+        let available = ui.available_size();
+        let (rect, _response) = ui.allocate_exact_size(available, Sense::hover());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 12.0, Color32::from_rgb(10, 15, 21));
+        painter.rect_stroke(rect, 12.0, Stroke::new(1.0_f32, BORDER));
+
+        let original = self.enhance.source_texture.clone();
+        let result = self.enhance.result_texture.clone();
+        if original.is_none() {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Kéo thả ảnh vào cửa sổ\nhoặc bấm “Chọn ảnh”",
+                egui::FontId::proportional(18.0),
+                TEXT_DIM,
+            );
+            return;
+        }
+
+        let dims = if result.is_some() {
+            (self.enhance.result_size.0 as f32, self.enhance.result_size.1 as f32)
+        } else {
+            (self.enhance.source_size.0 as f32, self.enhance.source_size.1 as f32)
+        };
+        let base_fit = fit_size(
+            Vec2::new(dims.0.max(1.0), dims.1.max(1.0)),
+            rect.shrink2(Vec2::new(16.0, 12.0)).size(),
+        );
+        let base_center = rect.center();
+
+        let space_down = ui.ctx().input(|i| i.key_down(egui::Key::Space))
+            && !ui.ctx().wants_keyboard_input();
+        let primary_down = ui.ctx().input(|i| i.pointer.primary_down());
+        let hover_pos = ui.ctx().input(|i| i.pointer.hover_pos());
+
+        if space_down && primary_down && self.zoom > 1.0001 {
+            if !self.pan_active {
+                if let Some(pointer) = hover_pos {
+                    if rect.contains(pointer) {
+                        self.pan_active = true;
+                        self.pan_start_pointer = Some(pointer);
+                        self.pan_start_offset = self.pan;
+                    }
+                }
+            }
+            if self.pan_active {
+                if let (Some(pointer), Some(start)) = (hover_pos, self.pan_start_pointer) {
+                    self.pan = self.pan_start_offset + (pointer - start);
+                }
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
+        } else {
+            self.pan_active = false;
+            self.pan_start_pointer = None;
+        }
+
+        if !primary_down {
+            self.zoom_click_latched = false;
+        }
+        if !space_down && primary_down && !self.zoom_click_latched {
+            if let Some(pointer) = hover_pos {
+                if rect.contains(pointer) {
+                    self.zoom_click_latched = true;
+                    let ctrl = ui.ctx().input(|i| i.modifiers.ctrl);
+                    let factor = if ctrl { 1.0 / 1.4 } else { 1.4 };
+                    self.zoom_at(pointer, base_center, factor);
+                }
+            }
+        }
+
+        self.zoom = self.zoom.clamp(1.0, 16.0);
+        if self.zoom <= 1.0001 {
+            self.zoom = 1.0;
+            self.pan = Vec2::ZERO;
+        }
+        self.clamp_pan(base_fit);
+
+        if let Some(pointer) = hover_pos {
+            if rect.contains(pointer) && !space_down {
+                let ctrl = ui.ctx().input(|i| i.modifiers.ctrl);
+                ui.ctx().set_cursor_icon(if ctrl {
+                    egui::CursorIcon::ZoomOut
+                } else {
+                    egui::CursorIcon::ZoomIn
+                });
+            }
+        }
+
+        let image_rect = Rect::from_center_size(base_center + self.pan, base_fit * self.zoom);
+        if image_rect.width() <= 2.0 {
+            return;
+        }
+        draw_checkerboard(&painter, image_rect);
+        let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+
+        match self.view_mode {
+            ViewMode::Result => {
+                if let Some(texture) = result.as_ref() {
+                    painter.image(texture.id(), image_rect, uv, Color32::WHITE);
+                } else if let Some(texture) = original.as_ref() {
+                    painter.image(texture.id(), image_rect, uv, Color32::WHITE);
+                }
+            }
+            ViewMode::Original => {
+                if let Some(texture) = original.as_ref() {
+                    painter.image(texture.id(), image_rect, uv, Color32::WHITE);
+                }
+            }
+            ViewMode::Compare => {
+                if let (Some(result), Some(original)) = (result.as_ref(), original.as_ref()) {
+                    let x = image_rect.left() + image_rect.width() * self.compare_ratio;
+                    let left = Rect::from_min_max(image_rect.min, egui::pos2(x, image_rect.max.y));
+                    let right = Rect::from_min_max(egui::pos2(x, image_rect.min.y), image_rect.max);
+                    painter
+                        .with_clip_rect(left)
+                        .image(result.id(), image_rect, uv, Color32::WHITE);
+                    painter
+                        .with_clip_rect(right)
+                        .image(original.id(), image_rect, uv, Color32::WHITE);
+                    painter.line_segment(
+                        [egui::pos2(x, image_rect.top()), egui::pos2(x, image_rect.bottom())],
+                        Stroke::new(1.5_f32, Color32::from_rgb(235, 248, 246)),
+                    );
+                    painter.circle_filled(
+                        egui::pos2(x, image_rect.center().y),
+                        13.0,
+                        Color32::from_rgb(10, 18, 28),
+                    );
+                    painter.circle_stroke(
+                        egui::pos2(x, image_rect.center().y),
+                        13.0,
+                        Stroke::new(1.0_f32, Color32::WHITE),
+                    );
+                } else if let Some(texture) = result.as_ref() {
+                    painter.image(texture.id(), image_rect, uv, Color32::WHITE);
+                }
+            }
+        }
+
+        painter.rect_stroke(
+            image_rect,
+            0.0,
+            Stroke::new(1.0_f32, Color32::from_rgb(40, 55, 72)),
+        );
+
+        let status_line = {
+            let mut parts = Vec::new();
+            let (width, height) = self.enhance.source_size;
+            if width > 0 {
+                parts.push(format!("Ảnh gốc {width} × {height}px"));
+            }
+            let (rw, rh) = self.enhance.result_size;
+            if rw > 0 {
+                parts.push(format!("Kết quả {rw} × {rh}px"));
+                parts.push(format!("{:.1}s", self.enhance.elapsed_ms as f32 / 1000.0));
+            }
+            parts.join("  ·  ")
+        };
+        painter.text(
+            egui::pos2(rect.left() + 16.0, rect.bottom() - 14.0),
+            egui::Align2::LEFT_BOTTOM,
+            status_line,
+            egui::FontId::proportional(11.0),
+            TEXT_MUTED,
+        );
+
+        if !self.busy && self.enhance.result_cache.is_none() {
+            painter.text(
+                egui::pos2(rect.center().x, rect.bottom() - 54.0),
+                egui::Align2::CENTER_CENTER,
+                "Bấm “Tăng chất lượng” ở cột bên phải để bắt đầu.",
+                egui::FontId::proportional(11.5),
+                TEXT_DIM,
+            );
+        }
     }
 
     fn draw_library(&mut self, ui: &mut egui::Ui) {
@@ -2649,7 +3589,13 @@ impl eframe::App for TachNenApp {
                 .collect()
         });
         if !dropped.is_empty() {
-            self.add_paths(dropped);
+            if self.mode == AppMode::Enhance {
+                if let Some(first) = dropped.into_iter().next() {
+                    self.set_enhance_source(first, ctx);
+                }
+            } else {
+                self.add_paths(dropped);
+            }
         }
 
         if !ctx.wants_keyboard_input() && self.edit.is_some() {
@@ -2688,7 +3634,11 @@ impl eframe::App for TachNenApp {
             painter.text(
                 screen.center(),
                 egui::Align2::CENTER_CENTER,
-                "Thả ảnh để thêm vào thư viện",
+                if self.mode == AppMode::Enhance {
+                    "Thả ảnh để tăng chất lượng"
+                } else {
+                    "Thả ảnh để thêm vào thư viện"
+                },
                 egui::FontId::proportional(24.0),
                 ACCENT,
             );
@@ -2729,6 +3679,23 @@ impl eframe::App for TachNenApp {
                         ui.add(egui::DragValue::new(&mut import.input_height).range(64..=4096));
                         ui.label("px");
                     });
+                    egui::ComboBox::from_id_salt("import-task")
+                        .selected_text(match import.task_index {
+                            1 => "Tăng chất lượng (siêu phân giải)",
+                            _ => "Tách nền (segmentation)",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut import.task_index,
+                                0,
+                                "Tách nền (segmentation)",
+                            );
+                            ui.selectable_value(
+                                &mut import.task_index,
+                                1,
+                                "Tăng chất lượng (siêu phân giải)",
+                            );
+                        });
                     egui::ComboBox::from_id_salt("import-norm")
                         .selected_text(match import.norm_index {
                             0 => "ImageNet",
@@ -2779,16 +3746,33 @@ impl eframe::App for TachNenApp {
 
         if let Some(error) = self.error_message.clone() {
             let mut close = false;
+            let mut install_runtime = false;
+            let can_install_runtime = Self::vc_redist_path().is_some()
+                && (error.contains("Windows error 126")
+                    || error.contains("Windows error 1114")
+                    || error.contains("không tìm thấy DLL phụ thuộc"));
             egui::Window::new("Có lỗi xảy ra")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.label(RichText::new(error).color(DANGER));
-                    if ui.button("Đóng").clicked() {
-                        close = true;
-                    }
+                    ui.horizontal(|ui| {
+                        if can_install_runtime
+                            && ui
+                                .button(RichText::new("Cài VC++ Runtime").strong())
+                                .clicked()
+                        {
+                            install_runtime = true;
+                        }
+                        if ui.button("Đóng").clicked() {
+                            close = true;
+                        }
+                    });
                 });
+            if install_runtime {
+                self.install_vc_runtime();
+            }
             if close {
                 self.error_message = None;
             }

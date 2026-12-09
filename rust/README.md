@@ -18,6 +18,8 @@ xoá.
 
 - Thư viện ảnh, kéo-thả ảnh/thư mục, xử lý hàng loạt.
 - Model U²-Net Lite / U²-Net / IS-Net; tải có kiểm tra MD5, sau đó offline.
+- **Tăng chất lượng ảnh** (công cụ riêng): siêu phân giải Real-ESRGAN General ×4
+  (ONNX) chạy CPU theo từng ô, làm nét/giảm nhiễu; xem so sánh và lưu PNG/JPG.
 - Xem **Kết quả / So sánh / Ảnh gốc** và kéo slider so sánh.
 - **Zoom / pan**: `click trái` zoom vào quanh điểm bấm, `Ctrl+click` thu nhỏ,
   giữ `Space` + kéo để di chuyển; có nút `−`/`+`/`Vừa khung` và hiển thị %.
@@ -47,6 +49,7 @@ rust/src/app.rs           giao diện egui, preview, zoom/pan, banner, tương t
 rust/src/banner.rs        JSON/ảnh banner, cache, mở link quảng cáo
 rust/src/worker.rs        luồng nền: load, suy luận, tải model, xuất
 rust/src/segmentation.rs  ONNX Runtime + tiền/hậu xử lý mask
+rust/src/enhance.rs       siêu phân giải ảnh (Real-ESRGAN), chia ô + ghép
 rust/src/outline.rs       đường bo ngoài (distance transform)
 rust/src/imageops.rs      decode/encode, resize, orientation, background
 rust/src/brush.rs         cọ alpha + undo/redo + cache
@@ -126,6 +129,29 @@ Dòng `exit code: 1` chỉ là kết quả cuối; nguyên nhân thật nằm �
 5. Thêm loại trừ antivirus cho `rust\target` và `tools\mingw64` nếu file bị khoá.
 6. Gửi 30 dòng cuối `rust/build.log` nếu vẫn lỗi.
 
+#### Lỗi `Không nạp được onnxruntime.dll` / `LoadLibraryExW failed`
+
+`LoadLibraryExW failed` là lỗi Windows, không phải lỗi model. Kiểm tra:
+
+1. Tệp `onnxruntime.dll` phải nằm **cạnh `reMoveBG.exe`** và đúng kích thước
+   khoảng **17 MB** (bản repo: 17.328.152 byte). Nếu thiếu/0 byte, chép lại từ
+   `rust/publish/onnxruntime.dll`.
+2. DLL phải là bản **Windows x64**. DLL 32-bit hoặc file hỏng sẽ báo mã 193.
+3. Cài **Microsoft Visual C++ Redistributable 2015–2022 x64** nếu máy chưa có.
+   ONNX Runtime cần `MSVCP140.dll`, `MSVCP140_1.dll`, `VCRUNTIME140.dll`,
+   `VCRUNTIME140_1.dll`.
+   Bản publish có kèm `vc_redist.x64.exe`; hộp thoại lỗi sẽ có nút
+   **Cài VC++ Runtime** để chạy installer này (cài xong mở lại app).
+4. Antivirus có thể chặn/quarantine DLL; thêm loại trừ cho thư mục app.
+5. Có thể chỉ định đường dẫn DLL bằng biến môi trường:
+   ```powershell
+   $env:ORT_DYLIB_PATH = "D:\Apps\removeBg\rust\publish\onnxruntime.dll"
+   ```
+6. Chạy đúng bản đã publish, không chỉ copy mỗi file `.exe`.
+
+Ứng dụng đã bổ sung chẩn đoán mã lỗi Windows (`2`, `126`, `193`, `1114`…) để
+biết chính xác đang thiếu DLL phụ thuộc hay sai kiến trúc.
+
 #### Lỗi `cannot find C:/Users/<tên>` / `default-manifest.o`
 
 Đây là lỗi do **MinGW nằm trong đường dẫn có dấu cách** (thường là bản WinGet
@@ -194,6 +220,19 @@ Tùy chọn demo/automation: `--select-all` tự chọn toàn bộ object sau kh
 
 Lưu ý: đường bo không bị “nướng” vào cache; nó được tính lại từ alpha hiện tại
 khi preview, sau mỗi nét cọ, và khi xuất ảnh.
+
+## Tăng chất lượng ảnh
+
+Chuyển chế độ bằng nút **Tăng chất lượng** ở thanh tiêu đề (tách biệt với tách nền):
+
+1. **Chọn ảnh** hoặc kéo-thả ảnh vào cửa sổ.
+2. Chọn model **Real-ESRGAN General ×4**; bấm **Tải xuống** nếu chưa có (4,9 MB).
+3. Chỉnh **đầu ra ×2/×4** và **kích thước ô**; bấm **Tăng chất lượng**.
+4. Xem **So sánh** rồi **Lưu ảnh** (PNG/JPG).
+
+Model tăng chất lượng dùng chung thư mục `%LOCALAPPDATA%\RemoveBg\models\builtin`.
+Có thể nhập model siêu phân giải ONNX khác qua **Nhập mô hình ONNX** và chọn tác vụ
+“Tăng chất lượng (siêu phân giải)”. Đặt `Scale` trong manifest đúng hệ số mô hình.
 
 ## Huấn luyện thêm
 

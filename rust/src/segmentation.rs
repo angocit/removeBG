@@ -266,14 +266,21 @@ impl Predictor {
 
 static RUNTIME: OnceLock<Result<(), String>> = OnceLock::new();
 
-fn ensure_runtime() -> Result<()> {
+pub(crate) fn ensure_runtime() -> Result<()> {
     let result = RUNTIME.get_or_init(|| {
         let Some(path) = find_runtime_dll() else {
             return Err(
-                "Thiếu onnxruntime.dll. Hãy chép tệp này cạnh RemoveBg.exe (xem rust/README.md)."
+                "Thiếu onnxruntime.dll. Hãy chép tệp này cạnh RemoveBG.exe (xem rust/README.md)."
                     .to_string(),
             );
         };
+        if let Some(detail) = probe_runtime_dll(&path) {
+            return Err(format!(
+                "Không nạp được onnxruntime.dll ({}): {detail}. \
+                 Kiểm tra tệp DLL đúng bản x64 và đã cài Visual C++ Redistributable 2015-2022 x64.",
+                path.display()
+            ));
+        }
         ort::init_from(&path)
             .map(|_| ())
             .map_err(|error| format!("Không nạp được onnxruntime.dll ({}): {error}", path.display()))
@@ -297,6 +304,68 @@ fn find_runtime_dll() -> Option<PathBuf> {
     ];
 
     candidates.into_iter().flatten().find(|path| path.is_file())
+}
+
+#[cfg(target_os = "windows")]
+fn probe_runtime_dll(path: &Path) -> Option<String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryExW(
+            file_name: *const u16,
+            file: *mut c_void,
+            flags: u32,
+        ) -> *mut c_void;
+        fn FreeLibrary(module: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
+
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let wide: Vec<u16> = resolved
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let module = unsafe {
+        LoadLibraryExW(
+            wide.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_WITH_ALTERED_SEARCH_PATH,
+        )
+    };
+    if module.is_null() {
+        let code = unsafe { GetLastError() };
+        Some(format!("Windows error {code} ({})", win32_error_hint(code)))
+    } else {
+        unsafe {
+            FreeLibrary(module);
+        }
+        None
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn probe_runtime_dll(_path: &Path) -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn win32_error_hint(code: u32) -> &'static str {
+    match code {
+        2 => "không tìm thấy onnxruntime.dll hoặc DLL phụ thuộc",
+        3 => "không tìm thấy đường dẫn",
+        5 => "bị chặn quyền truy cập — kiểm tra antivirus/quyền đọc tệp",
+        32 => "tệp đang bị process khác khoá",
+        126 => "không tìm thấy DLL phụ thuộc — thường thiếu Visual C++ Redistributable",
+        127 => "không tìm thấy hàm trong DLL phụ thuộc",
+        193 => "sai kiến trúc 32/64-bit hoặc tệp DLL bị hỏng",
+        1114 => "DLL chạy hàm khởi tạo thất bại",
+        _ => "lỗi nạp thư viện",
+    }
 }
 
 fn post_process(raw: &[f32], mode: PostProcess, invert: bool) -> Vec<f32> {

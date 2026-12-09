@@ -104,6 +104,13 @@ if (Test-Path $bannerImage) {
     Copy-Item $bannerImage $assetsOut -Force
 }
 
+$vcRedist = Join-Path $root "vendor\vc_redist.x64.exe"
+if (Test-Path $vcRedist) {
+    Copy-Item $vcRedist $output -Force
+} else {
+    Write-Host "CANH BAO: khong thay vendor\vc_redist.x64.exe - bo qua VC++ Runtime installer." -ForegroundColor Yellow
+}
+
 Write-Host ""
 Write-Host "Đã xuất bản Rust vào: $output" -ForegroundColor Green
 Write-Host "Chạy: $output\reMoveBG.exe"

@@ -23,7 +23,11 @@ Máy nhân viên (Windows x64)
 
 1. Copy toàn bộ thư mục `rust/publish/` vào máy đích.
 2. Chạy `reMoveBG.exe`.
-3. Không cần .NET Runtime hay Visual C++ Runtime.
+3. Không cần .NET Runtime. Máy chưa có **Visual C++ Redistributable 2015–2022
+   x64** thì bấm **Cài VC++ Runtime** trong hộp thoại lỗi; app sẽ chạy
+   `vc_redist.x64.exe` đi kèm (cần UAC). Cài xong mở lại app.
+4. Không chạy chỉ mỗi `reMoveBG.exe`; phải giữ `onnxruntime.dll`,
+   `vc_redist.x64.exe` và các DLL runtime cạnh exe.
 
 Nếu tự build:
 
@@ -34,7 +38,8 @@ powershell -ExecutionPolicy Bypass -File .\publish.ps1 -MingwPath "D:\mingw64\bi
 ```
 
 `publish.ps1` tự copy `onnxruntime.dll`, `libgcc_s_seh-1.dll`,
-`libwinpthread-1.dll`, `banner.json` và `assets/banner.png` cạnh exe.
+`libwinpthread-1.dll`, `banner.json`, `assets/banner.png` và
+`vc_redist.x64.exe` cạnh exe.
 
 ### Offline 100%
 
